@@ -4,6 +4,39 @@ import numpy as np
 import os
 import threading
 import subprocess
+import urllib.request
+
+# Check if legacy MediaPipe solutions (0.10.14 and earlier) are available
+USE_LEGACY_MP = False
+try:
+    if hasattr(mp, "solutions") and hasattr(mp.solutions, "selfie_segmentation") and hasattr(mp.solutions, "hands"):
+        USE_LEGACY_MP = True
+except Exception:
+    USE_LEGACY_MP = False
+
+
+def _ensure_model(model_filename, download_url):
+    """Ensure a model asset exists locally, downloading if necessary."""
+    target_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "assets", "models")
+    os.makedirs(target_dir, exist_ok=True)
+    target_path = os.path.join(target_dir, model_filename)
+    if not os.path.exists(target_path):
+        if os.path.exists(model_filename):
+            return model_filename
+        print(f"Downloading {model_filename} for MediaPipe Tasks...")
+        urllib.request.urlretrieve(download_url, target_path)
+    return target_path
+
+
+class HandWrapper:
+    def __init__(self, landmarks):
+        self.landmark = landmarks
+
+
+class ResultsWrapper:
+    def __init__(self, hand_landmarks_list):
+        self.multi_hand_landmarks = [HandWrapper(lm) for lm in hand_landmarks_list] if hand_landmarks_list else None
+
 
 # Try importing pygame, or fallback gracefully
 try:
@@ -128,9 +161,21 @@ class Ghost:
         self.capture_background = False
         self.background_count = 0
         self.total_background_frames = 90
-        self.mp_selfie_segmentation = mp.solutions.selfie_segmentation
-        self.segmenter = self.mp_selfie_segmentation.SelfieSegmentation(model_selection=1)
-        
+        self.use_legacy = USE_LEGACY_MP
+        if self.use_legacy:
+            self.mp_selfie_segmentation = mp.solutions.selfie_segmentation
+            self.segmenter = self.mp_selfie_segmentation.SelfieSegmentation(model_selection=1)
+        else:
+            from mediapipe.tasks.python import vision, BaseOptions
+            model_path = _ensure_model(
+                "selfie_segmenter.tflite",
+                "https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite"
+            )
+            options = vision.ImageSegmenterOptions(
+                base_options=BaseOptions(model_asset_path=model_path),
+                output_confidence_masks=True
+            )
+            self.segmenter = vision.ImageSegmenter.create_from_options(options)
 
     def store_background(self,frame,key):
         
@@ -198,22 +243,32 @@ class Ghost:
         )
 
         # MediaPipe segmentation
-        result = self.segmenter.process(rgb_frame)
+        if self.use_legacy:
+            result = self.segmenter.process(rgb_frame)
+            raw_mask = result.segmentation_mask
+        else:
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+            seg_res = self.segmenter.segment(mp_image)
+            if seg_res and seg_res.confidence_masks:
+                raw_mask = seg_res.confidence_masks[0].numpy_view()
+                if raw_mask.ndim == 3 and raw_mask.shape[2] == 1:
+                    raw_mask = raw_mask.squeeze(axis=2)
+            else:
+                raw_mask = None
 
-        if result.segmentation_mask is None:
-
+        if raw_mask is None:
             if self.previous_mask is not None:
                 return self.previous_mask
 
             return np.zeros(
-                (h,w),
+                (h, w),
                 dtype=np.float32
             )
 
         # Resize mask back to original
         mask = cv2.resize(
-            result.segmentation_mask,
-            (w,h),
+            raw_mask,
+            (w, h),
             interpolation=cv2.INTER_LINEAR
         ).astype(np.float32)
 
@@ -535,35 +590,46 @@ class Ghost:
 class HandTracker:
 
     def __init__(self):
+        self.use_legacy = USE_LEGACY_MP
+        if self.use_legacy:
+            self.mp_hands = mp.solutions.hands
+            self.hands = self.mp_hands.Hands(
+                static_image_mode = False,
+                max_num_hands = 1,
+                min_detection_confidence = 0.5,
+                min_tracking_confidence = 0.5
+            )
+        else:
+            from mediapipe.tasks.python import vision, BaseOptions
+            model_path = _ensure_model(
+                "hand_landmarker.task",
+                "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/latest/hand_landmarker.task"
+            )
+            options = vision.HandLandmarkerOptions(
+                base_options=BaseOptions(model_asset_path=model_path),
+                num_hands=1,
+                min_hand_detection_confidence=0.5,
+                min_hand_presence_confidence=0.5,
+                min_tracking_confidence=0.5
+            )
+            self.landmarker = vision.HandLandmarker.create_from_options(options)
 
-        # MediaPipe Hands
-        self.mp_hands = mp.solutions.hands
-
-        self.hands = self.mp_hands.Hands(
-            static_image_mode = False,
-            max_num_hands = 1,
-            min_detection_confidence = 0.5,
-            min_tracking_confidence = 0.5
-        )
-
-    def process(self,frame):
+    def process(self, frame):
         # converting BGR ---> RGB
         rgb_frame = cv2.cvtColor(
             frame,
             cv2.COLOR_BGR2RGB
         )
 
-        # Detect Hand
-        results = self.hands.process(
-            rgb_frame
-        )
+        if self.use_legacy:
+            return self.hands.process(rgb_frame)
+        else:
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+            res = self.landmarker.detect(mp_image)
+            return ResultsWrapper(res.hand_landmarks)
 
-        return results
-
-    def get_pinch_distance(self,results):
-
-        # No hand detected
-        if not results.multi_hand_landmarks:
+    def get_pinch_distance(self, results):
+        if not results or not results.multi_hand_landmarks:
             return None
 
         # Get first hand
